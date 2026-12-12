@@ -4443,6 +4443,10 @@ function couplesLayout(aIds, oRanks, aParents, aChildren, aPartners, oMembers, n
     return oX;
 }
 //*****************************************************************************
+// Rendered card widths by person id, measured after each render (spaceRenderedCards).
+const oRenderedCardWidths = new Map();
+let nWidthRelayouts = 0;
+//*****************************************************************************
 function graphLayout(aPeople, aRelationships, oRootId, oViewWidth) {
     const nCardWidth = 210, nStepX = 236, nStepY = 276, nGroupGap = 54;
     // Minimum space between different families in one generation (236 = one card).
@@ -4996,7 +5000,7 @@ oGroup17 => ({ ids: [...oGroup17.ids], order: oGroup17.order })));
         // Couple-aware x positions; generations stay as computed above.
         {
             const fnBirthYear = n => { const oM = /\b(\d{4})\b/.exec(String(oPersonMap.get(n)?.birth_date || '')); return oM ? +oM[1] : null; };
-            for (const [n, x] of couplesLayout(aIds4, oRanks, aParents5, aChildren3, aPartners2, oMembers, nStepX, nFamilyGap, new Map(nX6), fnBirthYear))
+            for (const [n, x] of couplesLayout(aIds4, oRanks, aParents5, aChildren3, aPartners2, oMembers, nStepX, nFamilyGap, new Map(nX6), fnBirthYear, n => oRenderedCardWidths.get(+n) ?? nCardWidth))
                 nX6.set(n, x);
         }
         const oFamilyRanges = new Map();
@@ -5283,6 +5287,22 @@ hEl2 => {
     });
     if (!aCards2.length)
         return;
+    // Remember real card widths (long names make cards wider than 210 px); if any
+    // changed, lay the tree out again once so centring uses the real widths.
+    let bWidthsChanged = false;
+    for (const oCardW of aCards2) {
+        const nW = Math.ceil(oCardW.w);
+        if (Math.abs((oRenderedCardWidths.get(oCardW.id) ?? 210) - nW) > 1) {
+            oRenderedCardWidths.set(oCardW.id, nW);
+            bWidthsChanged = true;
+        }
+    }
+    if (bWidthsChanged && nWidthRelayouts < 3) {
+        nWidthRelayouts++;
+        requestAnimationFrame(() => render());
+    }
+    else if (!bWidthsChanged)
+        nWidthRelayouts = 0;
     const oPositions3 = spaceCards(aCards2);
     for (const oCard2 of aCards2) {
         const nX8 = oPositions3.get(oCard2.id);
