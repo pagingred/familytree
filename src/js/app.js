@@ -4019,8 +4019,434 @@ oP16 => oP16.bottom + 24)));
  * @param {unknown} oViewWidth Vstupní hodnota viewWidth; význam odpovídá zpracovávanému prvku nebo stavu.
  * @returns {unknown} Hodnota použitá volající částí rozhraní.
  */
+/**
+ * @brief Couple-aware horizontal layout for one connected block of the classic tree.
+ * Generations (ranks) are taken as computed by graphLayout and never changed; only x
+ * positions are recomputed so that partners sit side by side, siblings stay together
+ * where possible and every parent couple is centred over its children.
+ * Steps: 1) partners in one generation form a node; 2) rows are ordered to reduce
+ * crossings (sibling blocks, families joined by a marriage placed end to end, in-laws
+ * without ancestors may sit anywhere); 3) initial positions; 4) each partner is placed
+ * next to their own siblings; 5) exact centring by bound-constrained least squares.
+ * @param {number[]} aIds People of the block.
+ * @param {Map<number,number>} oRanks Generation of each person.
+ * @param {Map<number,number[]>} aParents Parents of each person.
+ * @param {Map<number,number[]>} aChildren Children of each person.
+ * @param {Map<number,number[]>} aPartners Partners of each person (incl. co-parents).
+ * @param {Set<number>} oMembers Members of the block.
+ * @param {number} nStep Nominal card step (card width + gap).
+ * @param {number} nGap Minimum extra space between different families in a row.
+ * @param {Map<number,number>} oStartX Current x of each person (initial order).
+ * @param {function(number):?number} fnYear Birth year or null (sibling tie-break).
+ * @param {function(number):number} fnCardW Rendered card width of a person.
+ * @returns {Map<number,number>} Left x of each card.
+ */
+function couplesLayout(aIds, oRanks, aParents, aChildren, aPartners, oMembers, nStep, nGap, oStartX, fnYear, fnCardW = () => 210) {
+    const nCardGap = Math.max(18, nStep - 210); // space between cards inside a family
+    // 1. Nodes: partners in the same row are joined into one node.
+    const oRoot = new Map(aIds.map(n => [n, n]));
+    const fnFind = n => { while (oRoot.get(n) !== n) n = oRoot.get(n); return n; };
+    for (const n of aIds)
+        for (const m of aPartners.get(n))
+            if (oMembers.has(m) && oRanks.get(m) === oRanks.get(n) && fnFind(m) !== fnFind(n))
+                oRoot.set(fnFind(m), fnFind(n));
+    const oNodeOf = new Map(), aNodes = [];
+    for (const n of aIds) {
+        const r = fnFind(n);
+        if (!oNodeOf.has(r)) {
+            const oNode = { id: aNodes.length, members: [], rank: oRanks.get(n), up: new Set(), down: new Set() };
+            aNodes.push(oNode);
+            oNodeOf.set(r, oNode);
+        }
+        oNodeOf.get(r).members.push(n);
+        oNodeOf.set(n, oNodeOf.get(r));
+    }
+    // Order members of a node as a partner chain (A - B - C for someone with two spouses).
+    for (const oNode of aNodes) {
+        if (oNode.members.length < 3)
+            continue;
+        const oSet = new Set(oNode.members);
+        const nDeg = n => aPartners.get(n).filter(m => oSet.has(m)).length;
+        let nCur = oNode.members.find(n => nDeg(n) === 1) ?? oNode.members[0];
+        const aChain = [], oSeen = new Set();
+        while (nCur !== undefined && !oSeen.has(nCur)) {
+            aChain.push(nCur);
+            oSeen.add(nCur);
+            nCur = aPartners.get(nCur).find(m => oSet.has(m) && !oSeen.has(m));
+        }
+        oNode.members = [...aChain, ...oNode.members.filter(n => !oSeen.has(n))];
+    }
+    // Edges between nodes: child node -> parents' node (rows differ by parent/child links).
+    for (const oNode of aNodes)
+        for (const n of oNode.members)
+            for (const p of aParents.get(n))
+                if (oMembers.has(p) && oNodeOf.get(p) !== oNode) {
+                    oNode.up.add(oNodeOf.get(p));
+                    oNodeOf.get(p).down.add(oNode);
+                }
+    const aRanks = [...new Set(aNodes.map(o => o.rank))].sort((a, b) => a - b);
+    const oRows = new Map(aRanks.map(r => [r, []]));
+    for (const oNode of aNodes)
+        oRows.get(oNode.rank).push(oNode);
+    const fnStartX = oNode => oNode.members.reduce((s, n) => s + (oStartX.get(n) ?? 0), 0) / oNode.members.length;
+    const fnBirth = oNode => Math.min(...oNode.members.map(n => fnYear(n) ?? 9999));
+    for (const aRow of oRows.values())
+        aRow.sort((a, b) => fnStartX(a) - fnStartX(b));
+    // 2. Order each row. Siblings (children of the same parents' node) form a block
+    //    that stays together; a couple whose two partners come from two different
+    //    families joins those two blocks end to end, with the couple at the seam.
+    const fnFams = o => {
+        const oSet = new Set();
+        for (const n of o.members)
+            for (const p of aParents.get(n))
+                if (oMembers.has(p) && oNodeOf.get(p) !== o)
+                    oSet.add(oNodeOf.get(p));
+        return [...oSet];
+    };
+    const oSupers = new Map(); // rank -> [ chain: [{ free: [nodes], left, right }] ]
+    for (const r of aRanks) {
+        const oBlocks = new Map();
+        const fnBlock = k => { if (!oBlocks.has(k)) oBlocks.set(k, { nodes: [], links: [] }); return oBlocks.get(k); };
+        const aLinkNodes = [];
+        const oFamSize = new Map();
+        for (const o of oRows.get(r))
+            for (const f of fnFams(o))
+                oFamSize.set(f, (oFamSize.get(f) || 0) + 1);
+        for (const o of oRows.get(r)) {
+            // Primary family first: the one with more children in this row.
+            const aF = fnFams(o).sort((a, b) => oFamSize.get(b) - oFamSize.get(a));
+            if (!aF.length)
+                fnBlock('solo' + o.id).nodes.push(o);
+            else {
+                fnBlock(aF[0]).nodes.push(o);
+                if (aF.length >= 2)
+                    aLinkNodes.push([o, aF[0], aF[1]]);
+            }
+        }
+        const oUnion = new Map([...oBlocks.keys()].map(k => [k, k]));
+        const fnU = k => { while (oUnion.get(k) !== k) k = oUnion.get(k); return k; };
+        for (const [o, f1, f2] of aLinkNodes) {
+            const b1 = fnBlock(f1), b2 = fnBlock(f2);
+            // A family whose only child is this couple adds nothing to link to.
+            if (oFamSize.get(f1) < 2 || oFamSize.get(f2) < 2)
+                continue;
+            if (!oUnion.has(f2))
+                oUnion.set(f2, f2);
+            if (b1.links.length >= 2 || b2.links.length >= 2 || fnU(f1) === fnU(f2))
+                continue; // keep it simple: no branching or loops
+            b1.links.push({ node: o, other: f2 });
+            b2.links.push({ node: o, other: f1 });
+            b2.nodes.push(o);
+            oUnion.set(fnU(f2), fnU(f1));
+        }
+        const aChains = [], oDone = new Set();
+        for (const [k, b] of oBlocks) {
+            if (oDone.has(k) || b.links.length > 1)
+                continue;
+            const aChain = [];
+            let kCur = k, oPrev = null;
+            while (kCur !== undefined && !oDone.has(kCur)) {
+                oDone.add(kCur);
+                const b2 = oBlocks.get(kCur);
+                const oNext = b2.links.find(l => !oDone.has(l.other));
+                const nLeft = oPrev ? oPrev.node : null, nRight = oNext ? oNext.node : null;
+                aChain.push({ free: b2.nodes.filter(o => o !== nLeft && o !== nRight), left: nLeft, right: nRight });
+                oPrev = oNext;
+                kCur = oNext?.other;
+            }
+            aChains.push(aChain);
+        }
+        for (const [k, b] of oBlocks) // anything left (shouldn't happen) becomes its own chain
+            if (!oDone.has(k))
+                aChains.push([{ free: b.nodes, left: null, right: null }]);
+        oSupers.set(r, aChains);
+    }
+    const fnIndex = () => { const m = new Map(); for (const aRow of oRows.values()) aRow.forEach((o, i) => m.set(o, i)); return m; };
+    const fnCrossings = () => {
+        const oIdx = fnIndex();
+        let nCount = 0;
+        for (const r of aRanks) {
+            const aEdges = [];
+            for (const o of oRows.get(r))
+                for (const p of o.up)
+                    aEdges.push([oIdx.get(o), oIdx.get(p)]);
+            for (let i = 0; i < aEdges.length; i++)
+                for (let j = i + 1; j < aEdges.length; j++)
+                    if ((aEdges[i][0] - aEdges[j][0]) * (aEdges[i][1] - aEdges[j][1]) < 0)
+                        nCount++;
+        }
+        return nCount;
+    };
+    const fnSave = () => new Map([...oRows].map(([r, a]) => [r, [...a]]));
+    let oBest = null, nBest = Infinity;
+    for (let nPass = 0; nPass < 30; nPass++) {
+        const bDown = nPass % 2 === 0;
+        for (const r of (bDown ? aRanks : [...aRanks].reverse())) {
+            const oIdx = fnIndex();
+            const fnBary = o => {
+                const aN = [...(bDown ? o.down : o.up)];
+                return aN.length ? aN.reduce((s, x) => s + oIdx.get(x), 0) / aN.length : null;
+            };
+            const fnKey = o => fnBary(o) ?? oIdx.get(o);
+            const aBuilt = oSupers.get(r).map(aChain => {
+                let aSeq = [];
+                for (const oPart of aChain) {
+                    const aFree = [...oPart.free].sort((a, b) => fnKey(a) - fnKey(b) || fnBirth(a) - fnBirth(b) || oIdx.get(a) - oIdx.get(b));
+                    if (oPart.left && aSeq.at(-1) !== oPart.left)
+                        aSeq.push(oPart.left);
+                    aSeq.push(...aFree);
+                    if (oPart.right)
+                        aSeq.push(oPart.right);
+                }
+                const nHalf = Math.floor(aSeq.length / 2);
+                const fnMeanKey = a => a.length ? a.reduce((s, o) => s + fnKey(o), 0) / a.length : 0;
+                if (aSeq.length > 1 && fnMeanKey(aSeq.slice(0, nHalf)) > fnMeanKey(aSeq.slice(aSeq.length - nHalf)))
+                    aSeq.reverse();
+                return { aSeq, k: fnMeanKey(aSeq), i: Math.min(...aSeq.map(o => oIdx.get(o))) };
+            });
+            aBuilt.sort((a, b) => a.k - b.k || a.i - b.i);
+            oRows.set(r, aBuilt.flatMap(b => b.aSeq));
+        }
+        const nNow = fnCrossings();
+        if (nNow < nBest) {
+            nBest = nNow;
+            oBest = fnSave();
+        }
+    }
+    for (const [r, a] of oBest)
+        oRows.set(r, a);
+    // In-laws (no ancestors in the tree, so no siblings to stay with) can sit anywhere
+    // in their row, even between siblings, wherever that gives the fewest crossings.
+    for (let nRound = 0; nRound < 2; nRound++)
+        for (const r of aRanks) {
+            for (const o of [...oRows.get(r)].filter(x => !x.up.size && x.down.size)) {
+                const aRow = oRows.get(r).filter(x => x !== o);
+                let nBestAt = oRows.get(r).indexOf(o), nBestC = fnCrossings();
+                for (let i = 0; i <= aRow.length; i++) {
+                    oRows.set(r, [...aRow.slice(0, i), o, ...aRow.slice(i)]);
+                    const nC = fnCrossings();
+                    if (nC < nBestC) { nBestC = nC; nBestAt = i; }
+                }
+                oRows.set(r, [...aRow.slice(0, nBestAt), o, ...aRow.slice(nBestAt)]);
+            }
+        }
+    // 3. Coordinates: centre of each node near the mean of its parents' and children's
+    //    centres, keeping row order and spacing (pool-adjacent-violators per row).
+    const oCentre = new Map();
+    const fnWidth = o => o.members.reduce((s, n) => s + fnCardW(n), 0) + nCardGap * (o.members.length - 1);
+    const fnSep = (a, b) => (fnWidth(a) + fnWidth(b)) / 2 + nCardGap + (fnShareParents(a, b) ? 0 : nGap);
+    const fnShareParents = (a, b) => [...a.up].some(p => b.up.has(p));
+    for (const aRow of oRows.values()) {
+        let x = 0;
+        aRow.forEach((o, i) => { if (i) x += fnSep(aRow[i - 1], o); oCentre.set(o, x); });
+    }
+    const fnPlaceRow = (aRow, fnWant) => {
+        const aOff = [0];
+        for (let i = 1; i < aRow.length; i++)
+            aOff.push(aOff[i - 1] + fnSep(aRow[i - 1], aRow[i]));
+        const aPools = [];
+        aRow.forEach((o, i) => {
+            const v = fnWant(o) - aOff[i];
+            aPools.push({ s: i, e: i, sum: v, n: 1, mean: v });
+            while (aPools.length > 1 && aPools.at(-2).mean > aPools.at(-1).mean) {
+                const q = aPools.pop(), p = aPools.at(-1);
+                p.e = q.e; p.sum += q.sum; p.n += q.n; p.mean = p.sum / p.n;
+            }
+        });
+        for (const p of aPools)
+            for (let i = p.s; i <= p.e; i++)
+                oCentre.set(aRow[i], p.mean + aOff[i]);
+    };
+    const fnMean = a => a.reduce((s, v) => s + v, 0) / a.length;
+    for (let nPass = 0; nPass < 40; nPass++) {
+        const aOrder = nPass % 2 === 0 ? aRanks : [...aRanks].reverse();
+        for (const r of aOrder)
+            fnPlaceRow(oRows.get(r), o => {
+                const aN = [...o.up, ...o.down].map(x => oCentre.get(x));
+                return aN.length ? fnMean(aN) : oCentre.get(o);
+            });
+    }
+    // 4. Inside a couple, put each partner next to their own siblings (or, with no
+    //    siblings in the row, on the side of their own parents).
+    for (const o of aNodes) {
+        if (o.members.length !== 2)
+            continue;
+        const aRowS = oRows.get(o.rank), nAt = aRowS.indexOf(o);
+        const fnSibSide = n => {
+            const oPN = new Set(aParents.get(n).filter(p => oMembers.has(p)).map(p => oNodeOf.get(p)));
+            const aIdx = aRowS.map((x, i) => x !== o && [...x.up].some(p => oPN.has(p)) ? i - nAt : null).filter(v => v !== null);
+            return aIdx.length ? fnMean(aIdx) : 0;
+        };
+        const nS0 = fnSibSide(o.members[0]), nS1 = fnSibSide(o.members[1]);
+        if (nS0 || nS1) {
+            if (nS0 > nS1)
+                o.members.reverse();
+            continue;
+        }
+        const fnSide = n => { const a = aParents.get(n).filter(p => oMembers.has(p)).map(p => oCentre.get(oNodeOf.get(p))); return a.length ? fnMean(a) - oCentre.get(o) : 0; };
+        if (fnSide(o.members[0]) > fnSide(o.members[1]))
+            o.members.reverse();
+    }
+    // 5. Centre every parent couple exactly over its children where possible,
+    //    opening up space between neighbours instead of squeezing families.
+    //    Variables per row: centre of its first node and the extra gap (>= 0) after
+    //    each node. Minimised exactly (bound-constrained least squares):
+    //      W       * (parent centre - midpoint of first and last child card)  per family
+    //      EPS     * extra gap between different families                       (compact)
+    //      EPS_SIB * extra gap between siblings                  (siblings stay close)
+    const oFamilies = new Map();
+    for (const o of aNodes)
+        for (const n of o.members) {
+            const aP = aParents.get(n).filter(p => oMembers.has(p) && oNodeOf.get(p) !== o);
+            if (!aP.length)
+                continue;
+            const oP = oNodeOf.get(aP[0]);
+            if (!oFamilies.has(oP))
+                oFamilies.set(oP, []);
+            oFamilies.get(oP).push(n);
+        }
+    {
+        const W = 10, EPS = 0.15, EPS_SIB = 2, ANCHOR = 0.002;
+        const aVars = []; // { v, lo }
+        const oRowVar = new Map(), oGapVar = new Map(), oSepBefore = new Map();
+        for (const [r, aRow] of oRows) {
+            oRowVar.set(r, aVars.length);
+            aVars.push({ v: oCentre.get(aRow[0]), lo: -Infinity });
+            aRow.forEach((o, i) => {
+                if (!i)
+                    return;
+                const nSep = fnSep(aRow[i - 1], o);
+                oSepBefore.set(o, nSep);
+                oGapVar.set(o, aVars.length);
+                aVars.push({ v: Math.max(0, oCentre.get(o) - oCentre.get(aRow[i - 1]) - nSep), lo: 0 });
+            });
+        }
+        // Centre of a node as constant + sum of variables.
+        const fnExpr = o => {
+            const aRow = oRows.get(o.rank), nI = aRow.indexOf(o);
+            const aTerms = [[oRowVar.get(o.rank), 1]];
+            let nConst = 0;
+            for (let i = 1; i <= nI; i++) {
+                nConst += oSepBefore.get(aRow[i]);
+                aTerms.push([oGapVar.get(aRow[i]), 1]);
+            }
+            return { aTerms, nConst };
+        };
+        const fnCardOff = n => { const o = oNodeOf.get(n); let x = -fnWidth(o) / 2; for (const m of o.members) { if (m === n) return x + fnCardW(m) / 2; x += fnCardW(m) + nCardGap; } return 0; };
+        const aRes = []; // { terms: [[var, coef]], b }
+        const fnAdd = (aParts, nW) => { // aParts: [[expr, factor, constOffset]]
+            const oCoef = new Map();
+            let nB = 0;
+            for (const [oE, nF, nOff] of aParts) {
+                for (const [k, c] of oE.aTerms)
+                    oCoef.set(k, (oCoef.get(k) || 0) + nF * c);
+                nB -= nF * (oE.nConst + nOff);
+            }
+            aRes.push({ terms: [...oCoef].filter(([, c]) => c).map(([k, c]) => [k, c * nW]), b: nB * nW });
+        };
+        for (const [oP, aKids] of oFamilies) {
+            const nRank = oNodeOf.get(aKids[0]).rank;
+            const aSame = aKids.filter(n => oNodeOf.get(n).rank === nRank);
+            const fnPosKey = n => oRows.get(nRank).indexOf(oNodeOf.get(n)) * 10 + oNodeOf.get(n).members.indexOf(n);
+            aSame.sort((a, b) => fnPosKey(a) - fnPosKey(b));
+            const nF = aSame[0], nL = aSame.at(-1);
+            // Parents with no ancestors in the tree (in-laws) give way first when two
+            // families cannot both be centred.
+            const nW = oP.up.size ? W : W / 4;
+            // Centre over the parents actually recorded (e.g. one partner only).
+            const aRec = oP.members.filter(m => aKids.some(k => aParents.get(k).includes(m)));
+            const nPOff = aRec.length === 1 && oP.members.length > 1 ? fnCardOff(aRec[0]) : 0;
+            fnAdd([[fnExpr(oP), 1, nPOff], [fnExpr(oNodeOf.get(nF)), -0.5, fnCardOff(nF)], [fnExpr(oNodeOf.get(nL)), -0.5, fnCardOff(nL)]], nW);
+        }
+        for (const [o, k] of oGapVar) {
+            const aRow = oRows.get(o.rank), oPrev = aRow[aRow.indexOf(o) - 1];
+            aRes.push({ terms: [[k, fnShareParents(oPrev, o) ? EPS_SIB : EPS]], b: 0 });
+        }
+        for (const [r, k] of oRowVar)
+            aRes.push({ terms: [[k, ANCHOR]], b: ANCHOR * aVars[k].v });
+        // Bound-constrained least squares (Lawson-Hanson NNLS; row positions are free).
+        const n = aVars.length, m = aRes.length;
+        const A = aRes.map(oR => { const a = new Float64Array(n); for (const [k, c] of oR.terms) a[k] += c; return a; });
+        const B = aRes.map(oR => oR.b);
+        const bBounded = aVars.map(o => o.lo === 0);
+        const fnSolve = aP => { // least squares on the passive set, others = 0
+            const k = aP.length, M = aP.map(() => new Float64Array(k + 1));
+            for (let i = 0; i < k; i++) {
+                for (let j = i; j < k; j++) {
+                    let t = 0;
+                    for (let r = 0; r < m; r++) t += A[r][aP[i]] * A[r][aP[j]];
+                    M[i][j] = M[j][i] = t + (i === j ? 1e-9 : 0);
+                }
+                let t = 0;
+                for (let r = 0; r < m; r++) t += A[r][aP[i]] * B[r];
+                M[i][k] = t;
+            }
+            for (let c = 0; c < k; c++) { // Gaussian elimination with partial pivoting
+                let p = c;
+                for (let r = c + 1; r < k; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+                [M[c], M[p]] = [M[p], M[c]];
+                for (let r = c + 1; r < k; r++) {
+                    const f = M[r][c] / M[c][c];
+                    if (f) for (let j = c; j <= k; j++) M[r][j] -= f * M[c][j];
+                }
+            }
+            const z = new Float64Array(n);
+            for (let c = k - 1; c >= 0; c--) {
+                let t = M[c][k];
+                for (let j = c + 1; j < k; j++) t -= M[c][j] * z[aP[j]];
+                z[aP[c]] = t / M[c][c];
+            }
+            return z;
+        };
+        let x = new Float64Array(n);
+        const oPassive = new Set(aVars.map((o, i) => i).filter(i => !bBounded[i]));
+        x = fnSolve([...oPassive]);
+        for (let nOuter = 0; nOuter < 3 * n; nOuter++) {
+            const aResid = B.map((bb, r) => { let t = bb; for (let j = 0; j < n; j++) t -= A[r][j] * x[j]; return t; });
+            let nBest = -1, nBestW = 1e-6;
+            for (let j = 0; j < n; j++) {
+                if (!bBounded[j] || oPassive.has(j)) continue;
+                let w = 0;
+                for (let r = 0; r < m; r++) w += A[r][j] * aResid[r];
+                if (w > nBestW) { nBestW = w; nBest = j; }
+            }
+            if (nBest < 0) break;
+            oPassive.add(nBest);
+            for (let nInner = 0; nInner < 3 * n; nInner++) {
+                const z = fnSolve([...oPassive]);
+                const aBad = [...oPassive].filter(j => bBounded[j] && z[j] <= 1e-9);
+                if (!aBad.length) { x = z; break; }
+                let nAlpha = 1;
+                for (const j of aBad) nAlpha = Math.min(nAlpha, x[j] / (x[j] - z[j]));
+                for (let j = 0; j < n; j++) x[j] += nAlpha * (z[j] - x[j]);
+                for (const j of [...oPassive]) if (bBounded[j] && x[j] <= 1e-9) { oPassive.delete(j); x[j] = 0; }
+            }
+        }
+        aVars.forEach((o, i) => { o.v = x[i]; });
+        for (const [r, aRow] of oRows) {
+            let nX = aVars[oRowVar.get(r)].v;
+            aRow.forEach((o, i) => {
+                if (i)
+                    nX += oSepBefore.get(o) + aVars[oGapVar.get(o)].v;
+                oCentre.set(o, nX);
+            });
+        }
+    }
+    const oX = new Map();
+    for (const o of aNodes) {
+        let nLeft = oCentre.get(o) - fnWidth(o) / 2;
+        for (const n of o.members) {
+            oX.set(n, nLeft);
+            nLeft += fnCardW(n) + nCardGap;
+        }
+    }
+    return oX;
+}
+//*****************************************************************************
 function graphLayout(aPeople, aRelationships, oRootId, oViewWidth) {
     const nCardWidth = 210, nStepX = 236, nStepY = 276, nGroupGap = 54;
+    // Minimum space between different families in one generation (236 = one card).
+    const nFamilyGap = 300;
     const oPersonMap = new Map(aPeople.map(/** @h05-inline
  * @brief Převede prvek kolekce na hodnotu pro vykreslení či další zpracování.
  * @param {unknown} oP17 Hodnota oP17 předaná callbacku.
@@ -4567,6 +4993,12 @@ oGroup17 => ({ ids: [...oGroup17.ids], order: oGroup17.order })));
         nX6.clear();
         for (const [sId26, sValue9] of oBestPositions)
             nX6.set(sId26, sValue9);
+        // Couple-aware x positions; generations stay as computed above.
+        {
+            const fnBirthYear = n => { const oM = /\b(\d{4})\b/.exec(String(oPersonMap.get(n)?.birth_date || '')); return oM ? +oM[1] : null; };
+            for (const [n, x] of couplesLayout(aIds4, oRanks, aParents5, aChildren3, aPartners2, oMembers, nStepX, nFamilyGap, new Map(nX6), fnBirthYear))
+                nX6.set(n, x);
+        }
         const oFamilyRanges = new Map();
         for (const nId18 of aIds4) {
             const aParentIds3 = [...new Set(aParents5.get(nId18).filter(/** @h05-inline
